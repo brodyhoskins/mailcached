@@ -28,7 +28,7 @@ import (
 // error, never a plaintext session. With tap, it asks a provider that
 // offers NOTIFY to report changes in every folder (notifytap.go), and
 // says how in notify.
-func openSession(conn net.Conn, starttls bool, tlsConfig *tls.Config, username, password string, tap *notifyTap) (_ net.Conn, compressed bool, notify notifyMode, err error) {
+func openSession(conn net.Conn, starttls bool, tlsConfig *tls.Config, username, password string, id *imap.IDData, tap *notifyTap) (_ net.Conn, compressed bool, notify notifyMode, err error) {
 	h := imapraw.New(conn)
 	preauth, err := h.Greeting()
 	if err != nil {
@@ -58,6 +58,13 @@ func openSession(conn net.Conn, starttls bool, tlsConfig *tls.Config, username, 
 		h.Caps = nil
 		if err := h.Command("CAPABILITY"); err != nil {
 			return nil, false, 0, fmt.Errorf("IMAP capability: %w", err)
+		}
+	}
+	if id != nil && id.Name != "" && h.HasCap("ID") {
+		// On imapraw, which skips the reply: go-imap beta.10 fails to
+		// parse a server's ID list.
+		if err := sendID(h, id); err != nil {
+			return nil, false, 0, fmt.Errorf("IMAP ID: %w", err)
 		}
 	}
 	if tap != nil && h.HasCap("NOTIFY") {
@@ -176,4 +183,30 @@ func (c *sessionConn) Close() error {
 		c.inflater.Close()
 	}
 	return c.Conn.Close()
+}
+
+// sendID names the proxy (RFC 2971). A refusal does not matter.
+func sendID(h *imapraw.Conn, id *imap.IDData) error {
+	var fields []string
+	for _, kv := range [][2]string{{"name", id.Name}, {"version", id.Version}} {
+		if q, ok := quote(kv[1]); ok && kv[1] != "" {
+			fields = append(fields, `"`+kv[0]+`" `+q)
+		}
+	}
+	err := h.Command("ID (" + strings.Join(fields, " ") + ")")
+	var ie *imap.Error
+	if errors.As(err, &ie) {
+		return nil
+	}
+	return err
+}
+
+// quote returns s as an IMAP quoted string, or false if it needs a literal.
+func quote(s string) (string, bool) {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c == '\r' || c == '\n' || c == 0 || c >= 0x80 {
+			return "", false
+		}
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`, true
 }

@@ -121,7 +121,7 @@ func (u *Upstream) login(source, username, password string, id *imap.IDData, h *
 	}
 	// The handshake must not hang on a silent server.
 	_ = conn.SetDeadline(time.Now().Add(timeout))
-	sc, compressed, notify, err := openSession(conn, u.TLS == config.TLSStartTLS, tlsCfg, username, password, tap)
+	sc, compressed, notify, err := openSession(conn, u.TLS == config.TLSStartTLS, tlsCfg, username, password, id, tap)
 	if err != nil {
 		conn.Close()
 		return nil, false, 0, err
@@ -131,16 +131,6 @@ func (u *Upstream) login(source, username, password string, id *imap.IDData, h *
 	if err := c.WaitGreeting(); err != nil {
 		c.Close()
 		return nil, false, 0, fmt.Errorf("greeting from %s: %w", u.Addr, err)
-	}
-	// Name the proxy to providers that ask (RFC 2971), as clients do. A
-	// refusal does not matter.
-	if c.Caps().Has(imap.CapID) && id.Name != "" {
-		_, err := c.ID(id).Wait()
-		var ie *imap.Error
-		if err != nil && !errors.As(err, &ie) {
-			c.Close()
-			return nil, false, 0, fmt.Errorf("ID to %s: %w", u.Addr, err)
-		}
 	}
 	return c, compressed, notify, nil
 }
