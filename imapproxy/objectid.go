@@ -13,8 +13,8 @@ package imapproxy
 //     those commands, MAILBOXID into the end of a SELECT or EXAMINE (an
 //     untagged OK) and into the OK of a CREATE.
 //
-// Like COMPRESS, it needs the protocol in the clear: it is offered with
-// implicit TLS (or none), not with STARTTLS.
+// Like COMPRESS, it needs the protocol in the clear, which the wrapper
+// sees inside implicit TLS, after its own STARTTLS, or without TLS.
 
 import (
 	"bytes"
