@@ -100,13 +100,19 @@ func (a *Account) checkHeld(msgs []*Message) {
 		a.holdBusy = map[string]bool{}
 	}
 	keys := map[string][]*Message{}
+	busy := 0
 	for _, msg := range msgs {
 		if msg.held && msg.pUID != 0 && (keys[msg.key] != nil || !a.holdBusy[msg.key]) {
 			a.holdBusy[msg.key] = true
 			keys[msg.key] = append(keys[msg.key], msg)
+		} else if msg.held && msg.pUID != 0 {
+			busy++
 		}
 	}
 	a.mu.Unlock()
+	if busy > 0 {
+		a.b.Log.Info("held mail not read: being read already", "user", a.login, "count", busy)
+	}
 	if len(keys) == 0 {
 		return
 	}
@@ -272,6 +278,15 @@ func (a *Account) checkHeld(msgs []*Message) {
 		}
 		for box, n := range held {
 			a.b.Log.Info("new mail held: the transform holds it", "user", a.login, "mailbox", box, "count", n)
+		}
+		missing := map[string]int{}
+		for key := range first {
+			if _, ok := results[key]; !ok {
+				missing[info[key].box]++
+			}
+		}
+		for box, n := range missing {
+			a.b.Log.Info("new mail held: not read from the provider", "user", a.login, "mailbox", box, "count", n)
 		}
 	}()
 	for box, at := range a.locate(fetchHeaders) {
