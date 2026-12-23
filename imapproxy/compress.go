@@ -7,12 +7,13 @@ package imapproxy
 // are never mistaken for commands or responses.
 //
 // The wrapper must see the IMAP protocol in the clear, so it sits inside
-// implicit TLS and isn't used with STARTTLS.
+// implicit TLS, or does STARTTLS itself (starttls.go).
 
 import (
 	"bufio"
 	"bytes"
 	"compress/flate"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log/slog"
@@ -39,6 +40,9 @@ type compressListener struct {
 	// rejects it.
 	offer bool
 	trace *slog.Logger // logs commands and status replies; nil for none
+	// starttls, if set, is offered for STARTTLS, which the wrapper does
+	// (starttls.go).
+	starttls *tls.Config
 }
 
 func (l compressListener) Accept() (net.Conn, error) {
@@ -46,7 +50,7 @@ func (l compressListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	cc := newCompressConn(c, l.offer)
+	cc := newCompressConn(c, l.offer, l.starttls)
 	if l.trace != nil {
 		cc.trace = l.trace.With("remote", c.RemoteAddr().String())
 	}
@@ -64,6 +68,12 @@ type compressConn struct {
 	literal int64         // literal bytes still to pass on
 	authed  bool          // a LOGIN or AUTHENTICATE has been seen
 	offer   bool          // see compressListener
+	// starttls is the STARTTLS config (nil: none), tlsOn says it is done,
+	// and wire is the connection the client's bytes travel on: Conn, or
+	// TLS over it (wmu held, or readLoop before the first command).
+	starttls *tls.Config
+	tlsOn    bool
+	wire     net.Conn
 
 	// Server to client
 	wmu      sync.Mutex
@@ -94,14 +104,17 @@ type compressConn struct {
 	tSkip        int64
 }
 
-func newCompressConn(c net.Conn, offer bool) *compressConn {
-	cc := &compressConn{Conn: c, br: bufio.NewReader(c), offer: offer, obj: &objectState{},
+func newCompressConn(c net.Conn, offer bool, starttls *tls.Config) *compressConn {
+	cc := &compressConn{Conn: c, wire: c, br: bufio.NewReader(c), offer: offer, starttls: starttls, obj: &objectState{},
 		rd: make(chan inChunk), done: make(chan struct{}), injQ: make(chan []byte, 8)}
 	cc.ntf = &notifier{c: cc}
 	cc.in = cc.br
 	cc.out = c
 	cc.ow = &lineWriter{to: func() io.Writer { return cc.out }, rewrite: func(line []byte) []byte {
 		line = cc.obj.response(line)
+		if cc.beforeTLS() {
+			line = preTLSCaps(line)
+		}
 		if injected(line) {
 			return nil // the end of a command the wrapper slipped in
 		}
@@ -200,6 +213,24 @@ func (c *compressConn) readLoop() {
 		if err != nil && err != io.EOF {
 			send(inChunk{err: err})
 			return
+		}
+		if c.beforeTLS() {
+			if m := starttlsCmdRe.FindSubmatch(line); m != nil {
+				c.traceCommand(line)
+				if werr := c.startTLS(string(m[1])); werr != nil {
+					send(inChunk{err: werr})
+					return
+				}
+				continue
+			}
+			if authCmdRe.Match(line) {
+				c.traceCommand([]byte("LOGIN refused before TLS\r\n"))
+				if werr := c.refuseLogin(line); werr != nil {
+					send(inChunk{err: werr})
+					return
+				}
+				continue
+			}
 		}
 		if m := compressCmdRe.FindSubmatch(line); m != nil && c.offer {
 			if c.trace != nil {
@@ -327,7 +358,7 @@ func (c *compressConn) compress(tag, algorithm string) error {
 	// inflate package).
 	c.inflater = inflate.NewReader(c.br)
 	c.in = bufio.NewReader(c.inflater)
-	fw, err := flate.NewWriter(c.Conn, flate.DefaultCompression)
+	fw, err := flate.NewWriter(c.wire, flate.DefaultCompression)
 	if err != nil {
 		return err
 	}

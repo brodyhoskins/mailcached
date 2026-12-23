@@ -74,8 +74,8 @@ func (b *Server) Serve(l net.Listener) error {
 		Caps:   caps,
 		Logger: slogLogger{b.Log},
 	}
-	// COMPRESS=DEFLATE needs to see the protocol in the clear, so it sits
-	// inside implicit TLS and is not offered with STARTTLS.
+	// The wrapper needs to see the protocol in the clear, so it sits inside
+	// implicit TLS, or does STARTTLS itself.
 	switch {
 	case b.TLSConfig == nil:
 		// config only allows this with insecure_plaintext.
@@ -88,7 +88,10 @@ func (b *Server) Serve(l net.Listener) error {
 		// listener is TLS, so logins are safe.
 		opts.InsecureAuth = true
 	default:
-		opts.TLSConfig = b.TLSConfig
+		// go-imap never sees STARTTLS, so to it the connection is plain:
+		// the wrapper refuses logins until TLS is on.
+		l = compressListener{Listener: l, offer: true, trace: b.tracer(), starttls: b.TLSConfig}
+		opts.InsecureAuth = true
 	}
 	srv := imapserver.New(opts)
 	b.mu.Lock()

@@ -75,8 +75,7 @@ tls:
 # name: ["eth0:993", "192.168.1.10:143"].
 imap:
   listen: ":993"
-  tls: implicit                      # implicit | starttls. COMPRESS=DEFLATE
-                                     # is offered with implicit TLS only.
+  tls: implicit                      # implicit | starttls
   # timeout: 1m
   # max_message_bytes: 52428800      # largest APPEND
 
