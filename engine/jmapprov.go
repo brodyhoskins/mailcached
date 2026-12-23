@@ -92,6 +92,7 @@ type jemail struct {
 	received  time.Time
 	header    []byte // the syncSection fields
 	blob      jmap.ID
+	thread    string // the thread token: "jmap:" and the threadId
 }
 
 // jmapRefreshMin is the shortest time between two reads of the provider's
@@ -415,7 +416,7 @@ func (p *jmapProvider) names() {
 
 // syncProperties are what Email/get asks for the sync.
 func (p *jmapProvider) syncProperties() []string {
-	props := []string{"mailboxIds", "keywords", "receivedAt", "size", "blobId", "header:Message-ID:asRaw"}
+	props := []string{"mailboxIds", "keywords", "receivedAt", "size", "blobId", "threadId", "header:Message-ID:asRaw"}
 	if t := p.a.b.Transform; t != nil {
 		for _, f := range t.Fields() {
 			props = append(props, "header:"+f+":asRaw")
@@ -427,6 +428,9 @@ func (p *jmapProvider) syncProperties() []string {
 // jemailOf turns an Email/get result into what the sync keeps.
 func (p *jmapProvider) jemailOf(e *jmap.Email) *jemail {
 	out := &jemail{mailboxes: e.MailboxIDs, keywords: map[string]bool{}, size: e.Size, blob: e.BlobID}
+	if e.ThreadID != "" {
+		out.thread = "jmap:" + string(e.ThreadID)
+	}
 	for k, on := range e.Keywords {
 		if on {
 			out.keywords[strings.ToLower(k)] = true
@@ -806,10 +810,16 @@ func (c *jmapConn) Sync(name string, st SyncState) (*Delta, error) {
 	reset := st.Validity != 0 && st.Validity != b.validity
 	unchanged := !st.Force && !st.Stale && !st.RefetchFlags && st.Synced && !reset && st.Validity == b.validity &&
 		st.Next == b.next && st.Count == len(b.emailAt) && st.ModSeq == uint64(p.modseq)
-	if unchanged {
-		p.mu.Unlock()
+	p.mu.Unlock()
+	var threadless []imap.UID
+	if st.Synced && !reset && st.Threadless != nil {
+		threadless = st.Threadless()
+		threadless = threadless[:min(len(threadless), maxThreadFetch)]
+	}
+	if unchanged && len(threadless) == 0 {
 		return &Delta{Unchanged: true}, nil
 	}
+	p.mu.Lock()
 	all := make([]imap.UID, 0, len(b.emailAt))
 	for u := range b.emailAt {
 		all = append(all, u)
@@ -832,7 +842,7 @@ func (c *jmapConn) Sync(name string, st SyncState) (*Delta, error) {
 			p.mu.Unlock()
 		}
 	}
-	if err := p.ensure(ctx, b, append(slices.Clone(fresh), changed...)); err != nil {
+	if err := p.ensure(ctx, b, slices.Concat(fresh, changed, threadless)); err != nil {
 		return nil, err
 	}
 
@@ -850,7 +860,16 @@ func (c *jmapConn) Sync(name string, st SyncState) (*Delta, error) {
 			delete(d.Present, u) // gone meanwhile
 			continue
 		}
-		d.Fresh = append(d.Fresh, FreshMessage{UID: u, Flags: flagsOf(e, b, u), Date: e.received, Size: e.size, Header: e.header})
+		d.Fresh = append(d.Fresh, FreshMessage{UID: u, Flags: flagsOf(e, b, u), Date: e.received, Size: e.size, Header: e.header,
+			Thread: e.thread})
+	}
+	for _, u := range threadless {
+		if e := p.emails[b.emailAt[u]]; e != nil && e.thread != "" {
+			if d.Threads == nil {
+				d.Threads = map[imap.UID]string{}
+			}
+			d.Threads[u] = e.thread
+		}
 	}
 	for _, u := range changed {
 		if e := p.emails[b.emailAt[u]]; e != nil {

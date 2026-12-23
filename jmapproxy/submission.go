@@ -344,6 +344,6 @@ func (c *call) send(in *jmap.EmailSubmission) (*jmap.EmailSubmission, *jmap.SetE
 		return nil, &jmap.SetError{Type: jmap.SetForbiddenToSend, Description: desc}
 	}
 	now := time.Now().UTC()
-	return &jmap.EmailSubmission{IdentityID: in.IdentityID, EmailID: email, ThreadID: jmap.ID(threadID(string(email))),
+	return &jmap.EmailSubmission{IdentityID: in.IdentityID, EmailID: email, ThreadID: jmap.ID(threadOfUnlocked(c.c.acct, string(email))),
 		Envelope: env, SendAt: &now, UndoStatus: "final"}, nil
 }

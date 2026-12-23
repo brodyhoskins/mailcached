@@ -1,0 +1,202 @@
+diff -ruN a/imapclient/fetch.go b/imapclient/fetch.go
+--- a/imapclient/fetch.go
++++ b/imapclient/fetch.go
+@@ -20,6 +20,17 @@
+ //
+ // A nil options pointer is equivalent to a zero options value.
+ func (c *Client) Fetch(numSet imap.NumSet, options *imap.FetchOptions) *FetchCommand {
++	return c.FetchGmail(numSet, options, GmailFetchOptions{})
++}
++
++// GmailFetchOptions asks for the FETCH items of Gmail's X-GM-EXT-1
++// extension.
++type GmailFetchOptions struct {
++	MsgID, ThreadID, Labels bool
++}
++
++// FetchGmail is Fetch with the items of Gmail's X-GM-EXT-1 extension.
++func (c *Client) FetchGmail(numSet imap.NumSet, options *imap.FetchOptions, gmail GmailFetchOptions) *FetchCommand {
+ 	if options == nil {
+ 		options = new(imap.FetchOptions)
+ 	}
+@@ -32,7 +43,7 @@
+ 	}
+ 	enc := c.beginCommand(uidCmdName("FETCH", numKind), cmd)
+ 	enc.SP().NumSet(numSet).SP()
+-	writeFetchItems(enc.Encoder, numKind, options)
++	writeFetchItems(enc.Encoder, numKind, options, gmail)
+ 	if options.ChangedSince != 0 {
+ 		enc.SP().Special('(').Atom("CHANGEDSINCE").SP().ModSeq(options.ChangedSince).Special(')')
+ 	}
+@@ -40,7 +51,7 @@
+ 	return cmd
+ }
+ 
+-func writeFetchItems(enc *imapwire.Encoder, numKind imapwire.NumKind, options *imap.FetchOptions) {
++func writeFetchItems(enc *imapwire.Encoder, numKind imapwire.NumKind, options *imap.FetchOptions, gmail GmailFetchOptions) {
+ 	listEnc := enc.BeginList()
+ 
+ 	// Ensure we request UID as the first data item for UID FETCH, to be safer.
+@@ -57,6 +68,9 @@
+ 		"INTERNALDATE":  options.InternalDate,
+ 		"RFC822.SIZE":   options.RFC822Size,
+ 		"MODSEQ":        options.ModSeq,
++		"X-GM-MSGID":    gmail.MsgID,
++		"X-GM-THRID":    gmail.ThreadID,
++		"X-GM-LABELS":   gmail.Labels,
+ 	}
+ 	for k, req := range m {
+ 		if req {
+@@ -479,6 +493,28 @@
+ 
+ func (FetchItemDataModSeq) fetchItemData() {}
+ 
++// FetchItemDataGmailMsgID holds data returned by FETCH X-GM-MSGID.
++type FetchItemDataGmailMsgID struct {
++	MsgID uint64
++}
++
++func (FetchItemDataGmailMsgID) fetchItemData() {}
++
++// FetchItemDataGmailThreadID holds data returned by FETCH X-GM-THRID.
++type FetchItemDataGmailThreadID struct {
++	ThreadID uint64
++}
++
++func (FetchItemDataGmailThreadID) fetchItemData() {}
++
++// FetchItemDataGmailLabels holds data returned by FETCH X-GM-LABELS. A
++// label is a decoded mailbox name, or a system label such as "\\Inbox".
++type FetchItemDataGmailLabels struct {
++	Labels []string
++}
++
++func (FetchItemDataGmailLabels) fetchItemData() {}
++
+ // FetchBodySectionBuffer is a buffer for the data returned by
+ // FetchItemBodySection.
+ type FetchBodySectionBuffer struct {
+@@ -507,7 +543,10 @@
+ 	BodySection       []FetchBodySectionBuffer
+ 	BinarySection     []FetchBinarySectionBuffer
+ 	BinarySectionSize []FetchItemDataBinarySectionSize
+-	ModSeq            uint64 // requires CONDSTORE
++	ModSeq            uint64   // requires CONDSTORE
++	GmailMsgID        uint64   // requires X-GM-EXT-1
++	GmailThreadID     uint64   // requires X-GM-EXT-1
++	GmailLabels       []string // requires X-GM-EXT-1; nil if not asked
+ }
+ 
+ func (buf *FetchMessageBuffer) populateItemData(item FetchItemData) error {
+@@ -554,6 +593,12 @@
+ 		buf.BinarySectionSize = append(buf.BinarySectionSize, item)
+ 	case FetchItemDataModSeq:
+ 		buf.ModSeq = item.ModSeq
++	case FetchItemDataGmailMsgID:
++		buf.GmailMsgID = item.MsgID
++	case FetchItemDataGmailThreadID:
++		buf.GmailThreadID = item.ThreadID
++	case FetchItemDataGmailLabels:
++		buf.GmailLabels = item.Labels
+ 	default:
+ 		panic(fmt.Errorf("unsupported fetch item data %T", item))
+ 	}
+@@ -801,6 +846,38 @@
+ 				return dec.Err()
+ 			}
+ 			item = FetchItemDataModSeq{ModSeq: modSeq}
++		case "X-GM-MSGID", "X-GM-THRID":
++			var id uint64
++			if !dec.ExpectSP() || !dec.ExpectModSeq(&id) {
++				return dec.Err()
++			}
++			if attName == "X-GM-MSGID" {
++				item = FetchItemDataGmailMsgID{MsgID: id}
++			} else {
++				item = FetchItemDataGmailThreadID{ThreadID: id}
++			}
++		case "X-GM-LABELS":
++			if !dec.ExpectSP() {
++				return dec.Err()
++			}
++			labels := []string{}
++			err := dec.ExpectList(func() error {
++				var label string
++				if dec.Special('\\') {
++					if !dec.ExpectAtom(&label) {
++						return dec.Err()
++					}
++					label = "\\" + label
++				} else if !dec.ExpectMailbox(&label) {
++					return dec.Err()
++				}
++				labels = append(labels, label)
++				return nil
++			})
++			if err != nil {
++				return fmt.Errorf("in X-GM-LABELS: %w", err)
++			}
++			item = FetchItemDataGmailLabels{Labels: labels}
+ 		default:
+ 			return fmt.Errorf("unsupported msg-att name: %q", attName)
+ 		}
+diff -ruN a/imapclient/gmail_test.go b/imapclient/gmail_test.go
+--- a/imapclient/gmail_test.go
++++ b/imapclient/gmail_test.go
+@@ -0,0 +1,56 @@
++package imapclient_test
++
++import (
++	"bufio"
++	"net"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
++	"github.com/emersion/go-imap/v2"
++)
++
++func TestFetchGmail(t *testing.T) {
++	clientConn, serverConn := net.Pipe()
++	defer serverConn.Close()
++	client := imapclient.New(clientConn, nil)
++	defer client.Close()
++
++	gotCmd := make(chan string, 1)
++	go func() {
++		br := bufio.NewReader(serverConn)
++		serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1 X-GM-EXT-1] ready\r\n"))
++		line, err := br.ReadString('\n')
++		if err != nil {
++			return
++		}
++		gotCmd <- line
++		tag, _, _ := strings.Cut(line, " ")
++		serverConn.Write([]byte("* 1 FETCH (UID 7 X-GM-MSGID 1278455344230334865 X-GM-THRID 1266894439832287888 " +
++			"X-GM-LABELS (\\Inbox \\Sent Work \"With space\" &AOk-t&AOk-))\r\n" +
++			tag + " OK done\r\n"))
++	}()
++
++	msgs, err := client.FetchGmail(imap.UIDSetNum(7), nil, imapclient.GmailFetchOptions{
++		MsgID: true, ThreadID: true, Labels: true,
++	}).Collect()
++	if err != nil {
++		t.Fatalf("FetchGmail() = %v", err)
++	}
++	if cmd := <-gotCmd; !strings.Contains(cmd, "X-GM-MSGID") || !strings.Contains(cmd, "X-GM-THRID") ||
++		!strings.Contains(cmd, "X-GM-LABELS") {
++		t.Errorf("command %q lacks a Gmail item", cmd)
++	}
++	if len(msgs) != 1 {
++		t.Fatalf("got %d messages, want 1", len(msgs))
++	}
++	m := msgs[0]
++	if m.UID != 7 || m.GmailMsgID != 1278455344230334865 || m.GmailThreadID != 1266894439832287888 {
++		t.Errorf("got UID %d, msgid %d, thrid %d", m.UID, m.GmailMsgID, m.GmailThreadID)
++	}
++	want := []string{"\\Inbox", "\\Sent", "Work", "With space", "été"}
++	if !reflect.DeepEqual(m.GmailLabels, want) {
++		t.Errorf("labels %q, want %q", m.GmailLabels, want)
++	}
++}
