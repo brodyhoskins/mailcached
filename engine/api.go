@@ -274,7 +274,7 @@ var ErrTransform = errors.New("message could not be stored")
 // not say which it is.
 func (a *Account) Append(name string, data []byte, opts *imap.AppendOptions) (*Message, error) {
 	if a.b.Transform != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), a.b.Timeout)
+		ctx, cancel := context.WithTimeout(WithLogin(context.Background(), a.login), a.b.Timeout)
 		out, err := a.b.Transform.Write(ctx, data)
 		cancel()
 		if err != nil {

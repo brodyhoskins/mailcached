@@ -21,7 +21,7 @@ type Transform interface {
 	Read(ctx context.Context, raw []byte) (out []byte, status ReadStatus)
 	// Write turns a message a client stores with APPEND (a Sent copy, a
 	// draft) into the one the provider stores. An error refuses the
-	// APPEND.
+	// APPEND. LoginFrom gives the account's login.
 	Write(ctx context.Context, raw []byte) ([]byte, error)
 }
 
@@ -63,4 +63,18 @@ func (s ReadStatus) moveAway() (how moveAway, ok bool) {
 		return moveAway{act: AuthJunk, deferred: true, strict: true}, true
 	}
 	return moveAway{}, false
+}
+
+type loginKey struct{}
+
+// LoginFrom returns the login of the account a Transform's Write stores
+// for.
+func LoginFrom(ctx context.Context) (login string, ok bool) {
+	login, ok = ctx.Value(loginKey{}).(string)
+	return login, ok
+}
+
+// WithLogin returns ctx carrying login, as Write gets it.
+func WithLogin(ctx context.Context, login string) context.Context {
+	return context.WithValue(ctx, loginKey{}, login)
 }
