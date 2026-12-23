@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -421,4 +423,77 @@ func verdictIn(t *testing.T, c *imapclient.Client, box string) string {
 	}
 	t.Fatalf("no message Junked in %s", box)
 	return ""
+}
+
+// lockedBuf is a buffer for a log written from many goroutines.
+type lockedBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuf) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// TestAuthenticationOriginGone checks that mail deferred from a folder
+// deleted since stays in Junk, and is not tried again.
+func TestAuthenticationOriginGone(t *testing.T) {
+	var logs lockedBuf
+	e := newEnvConf(t, nil, func(eng *engine.Engine, _ *Server) {
+		eng.Authentication, eng.LookupTXT = engine.AuthStandard, lookupTXT
+		eng.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	})
+	up := login(t, e.provider, nil)
+	for _, box := range []string{"Junk", "Lists"} {
+		if err := up.Create(box, nil).Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := login(t, e.proxy, nil)
+	a := e.eng.Account(alice)
+	waitSyncing(t, e.b, alice)
+
+	later := time.Now().Add(time.Minute)
+	appendAt(t, up, "Lists", stamped("lost", "x@"+senders[0], "pass"), later)
+	eventually(t, "the message deferred to Junk", func() bool { return numIn(t, up, "Junk") == 1 })
+	if err := c.Delete("Lists").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		appendAt(t, up, "INBOX", stamped(fmt.Sprintf("new%d", i), "x@"+senders[i%len(senders)], "pass"), later.Add(time.Second))
+	}
+	eventually(t, "the stamp learned", func() bool { return len(a.AuthState().Stamp) == 1 })
+	eventually(t, "INBOX's mail back", func() bool {
+		e.eng.Recheck()
+		return numIn(t, up, "INBOX") == 20 && numIn(t, up, "Junk") == 1
+	})
+	eventually(t, "the record dropped", func() bool {
+		e.eng.Recheck()
+		return strings.Contains(logs.String(), "deferred mail kept")
+	})
+	if strings.Contains(logs.String(), "could not release mail") {
+		t.Fatalf("tried to release to the deleted folder:\n%s", logs.String())
+	}
+}
+
+func TestLazyExpungeNotChecked(t *testing.T) {
+	e, up, _, _ := authEnv(t, engine.AuthStandard)
+	if err := up.Create(".EXPUNGED", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+	c := login(t, e.proxy, nil)
+	waitSyncing(t, e.b, alice)
+	appendAt(t, up, ".EXPUNGED", stamped("gone", "x@"+senders[0], ""), time.Now().Add(time.Minute))
+	eventually(t, "the copy shown where it is", func() bool { return numIn(t, c, ".EXPUNGED") == 1 })
+	if n := numIn(t, up, "Junk"); n != 0 {
+		t.Fatalf("Junk has %d messages: the lazy_expunge copy was checked", n)
+	}
 }

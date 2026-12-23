@@ -252,6 +252,7 @@ func (a *Account) checkHeld(msgs []*Message) {
 		}
 	}
 	var fetch, fetchHeaders []*Message
+	first := map[string]bool{} // not read before, so far as the cache knows
 	for key, l := range keys {
 		if info[key].direct {
 			fetchHeaders = append(fetchHeaders, l[0])
@@ -259,8 +260,20 @@ func (a *Account) checkHeld(msgs []*Message) {
 			read(key, raw)
 		} else {
 			fetch = append(fetch, l[0])
+			first[key] = true
 		}
 	}
+	defer func() {
+		held := map[string]int{}
+		for key, st := range results {
+			if st == ReadHold && first[key] {
+				held[info[key].box]++
+			}
+		}
+		for box, n := range held {
+			a.b.Log.Info("new mail held: the transform holds it", "user", a.login, "mailbox", box, "count", n)
+		}
+	}()
 	for box, at := range a.locate(fetchHeaders) {
 		for chunk := range slices.Chunk(at.uids(), FetchBatch) {
 			c, err := a.conn(PriorityInteractive, box)

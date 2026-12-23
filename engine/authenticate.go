@@ -751,7 +751,7 @@ func (a *Account) renameAuth(name, newName string) {
 
 // authChecks reports whether new mail in box is checked (a.mu held).
 func (a *Account) authChecks(box string) bool {
-	if a.b.Authentication == "" || a.boxes[box] == nil {
+	if a.b.Authentication == "" || a.boxes[box] == nil || lazyExpunge(box) {
 		return false
 	}
 	skip := []imap.MailboxAttr{imap.MailboxAttrSent, imap.MailboxAttrDrafts, imap.MailboxAttrAll, imap.MailboxAttrFlagged,
@@ -759,10 +759,16 @@ func (a *Account) authChecks(box string) bool {
 	return !slices.ContainsFunc(skip, func(attr imap.MailboxAttr) bool { return a.hasRole(box, attr) })
 }
 
+// lazyExpunge reports whether box is Dovecot's lazy_expunge folder, which
+// gets a copy of every expunged message and no delivered mail.
+func lazyExpunge(box string) bool {
+	return strings.EqualFold(box, ".EXPUNGED") || strings.EqualFold(box, "EXPUNGED")
+}
+
 // authCopies reports whether box is All Mail or Flagged, whose new mail
 // is held but never moved (a.mu held).
 func (a *Account) authCopies(box string) bool {
-	return a.b.Authentication != "" && a.boxes[box] != nil &&
+	return a.b.Authentication != "" && a.boxes[box] != nil && !lazyExpunge(box) &&
 		(a.hasRole(box, imap.MailboxAttrAll) || a.hasRole(box, imap.MailboxAttrFlagged))
 }
 
@@ -1034,13 +1040,26 @@ func (a *Account) releaseDeferred() {
 	if a.b.Authentication == "" {
 		return
 	}
+	a.mu.Lock()
+	boxes := map[string]bool{}
+	for name, m := range a.boxes {
+		boxes[name] = m.selectable
+	}
+	a.mu.Unlock()
 	l := a.learning()
 	l.mu.Lock()
 	byFolder := map[string]map[string]string{} // folder -> key -> origin
 	ids := map[string]bool{}
 	settled := map[string]bool{} // not pending at snapshot
+	dropped := 0
 	if len(l.trusted()) > 0 {
 		for key, m := range l.Moved {
+			if m.Defer && !m.Pending && len(boxes) > 0 && !boxes[CanonicalName(m.Origin)] {
+				// Nowhere to return it to: it stays.
+				m.Defer = false
+				dropped++
+				continue
+			}
 			if m.Defer && m.Folder != "" && (m.Learning || m.At.Before(l.KnownSince)) {
 				if byFolder[m.Folder] == nil {
 					byFolder[m.Folder] = map[string]string{}
@@ -1051,6 +1070,10 @@ func (a *Account) releaseDeferred() {
 				settled[key] = !m.Pending
 			}
 		}
+	}
+	if dropped > 0 {
+		a.saveLearning(l)
+		a.b.Log.Info("deferred mail kept: its folder is gone", "user", a.login, "count", dropped)
 	}
 	l.mu.Unlock()
 	for folder, origins := range byFolder {
