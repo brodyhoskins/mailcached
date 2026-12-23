@@ -117,6 +117,9 @@ func (s *Session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 	if s.readOnly {
 		return errReadOnly
 	}
+	if op := s.labelStore(flags); op != nil {
+		return s.storeLabels(w, numSet, op, flags.Silent)
+	}
 	targets := s.targets(numSet)
 	if len(targets) == 0 {
 		return nil
