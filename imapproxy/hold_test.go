@@ -144,3 +144,27 @@ func TestRecheckDropsRetry(t *testing.T) {
 		t.Fatalf("after Recheck:\n%s", b)
 	}
 }
+
+// loginWriter is the sealer, noting the login Write gets.
+type loginWriter struct {
+	sealer
+	login atomic.Value
+}
+
+func (w *loginWriter) Write(ctx context.Context, raw []byte) ([]byte, error) {
+	if l, ok := engine.LoginFrom(ctx); ok {
+		w.login.Store(l)
+	}
+	return w.sealer.Write(ctx, raw)
+}
+
+// TestWriteLogin checks that Transform.Write learns the account's login.
+func TestWriteLogin(t *testing.T) {
+	w := &loginWriter{}
+	e := newEnvConf(t, nil, func(eng *engine.Engine, _ *Server) { eng.Transform = w })
+	c := login(t, e.proxy, nil)
+	appendAt(t, c, "INBOX", plain(bob, "Draft", "Hello."), time.Now())
+	if l, _ := w.login.Load().(string); l != alice {
+		t.Fatalf("Write got login %q, want %q", l, alice)
+	}
+}
