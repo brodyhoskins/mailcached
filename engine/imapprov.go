@@ -825,6 +825,20 @@ func (pc *imapConn) Subscribe(name string, on bool) error {
 
 // --- Sync -----------------------------------------------------------------
 
+// capGmail is Gmail's extension (X-GM-MSGID, X-GM-THRID, X-GM-LABELS),
+// which other servers may offer too.
+const capGmail = imap.Cap("X-GM-EXT-1")
+
+// maxThreadFetch caps the known messages one sync asks threads for.
+const maxThreadFetch = 5000
+
+func gmailThread(id uint64) string {
+	if id == 0 {
+		return ""
+	}
+	return "gm:" + strconv.FormatUint(id, 10)
+}
+
 // Sync is cheap when nothing changed: one STATUS. Otherwise it selects the
 // folder read-only and asks for the messages from the last UIDNEXT on
 // (their fingerprint fields, never the body), the changed flags of the
@@ -840,7 +854,13 @@ func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
 		return nil, err
 	}
 	fullFlags := st.RefetchFlags || (!condstore && time.Since(st.FlagsFull) > fullFlagInterval)
-	if !st.Force && !st.Stale && st.Synced && s.UIDValidity == st.Validity && s.UIDNext == st.Next &&
+	gmail := c.Caps().Has(capGmail)
+	var threadless []imap.UID
+	if gmail && st.Synced && st.Threadless != nil {
+		threadless = st.Threadless()
+		threadless = threadless[:min(len(threadless), maxThreadFetch)]
+	}
+	if len(threadless) == 0 && !st.Force && !st.Stale && st.Synced && s.UIDValidity == st.Validity && s.UIDNext == st.Next &&
 		s.NumMessages != nil && int(*s.NumMessages) == st.Count &&
 		(!condstore || s.HighestModSeq == st.ModSeq) && !fullFlags {
 		return &Delta{Unchanged: true}, nil
@@ -862,9 +882,10 @@ func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
 		BodySection: []*imap.FetchItemBodySection{pc.p.section()},
 	}
 
+	gfetch := imapclient.GmailFetchOptions{ThreadID: gmail}
 	var got []*imapclient.FetchMessageBuffer
 	if sel.NumMessages > 0 {
-		all, err := c.Fetch(imap.UIDSet{{Start: start, Stop: 0}}, fetch).Collect()
+		all, err := c.FetchGmail(imap.UIDSet{{Start: start, Stop: 0}}, fetch, gfetch).Collect()
 		if err != nil {
 			return nil, err
 		}
@@ -914,7 +935,7 @@ func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
 			}
 		}
 		if len(unseen) > 0 {
-			more, err := c.Fetch(imap.UIDSetNum(unseen...), fetch).Collect()
+			more, err := c.FetchGmail(imap.UIDSetNum(unseen...), fetch, gfetch).Collect()
 			if err != nil {
 				return nil, err
 			}
@@ -926,7 +947,21 @@ func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
 	for _, f := range got {
 		d.Next = max(d.Next, f.UID+1)
 		d.Fresh = append(d.Fresh, FreshMessage{UID: f.UID, Flags: NonNil(f.Flags), Date: f.InternalDate,
-			Size: f.RFC822Size, Header: f.FindBodySection(pc.p.section())})
+			Size: f.RFC822Size, Header: f.FindBodySection(pc.p.section()), Thread: gmailThread(f.GmailThreadID)})
+	}
+	if len(threadless) > 0 && !reset {
+		ts, err := c.FetchGmail(imap.UIDSetNum(threadless...), &imap.FetchOptions{UID: true}, gfetch).Collect()
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range ts {
+			if t := gmailThread(f.GmailThreadID); t != "" {
+				if d.Threads == nil {
+					d.Threads = map[imap.UID]string{}
+				}
+				d.Threads[f.UID] = t
+			}
+		}
 	}
 	for _, f := range changed {
 		// Asked for FLAGS: an empty list decodes as nil.

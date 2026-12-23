@@ -62,6 +62,10 @@ type Account struct {
 	// emails holds the messages clients see by email ID (EmailID): copies
 	// of one message in several folders are one email.
 	emails map[string][]*Message
+	// threads holds the email IDs of each thread by thread ID, and
+	// threadOf the thread ID of each email (thread.go).
+	threads  map[string]map[string]bool
+	threadOf map[string]string
 	// log records changes for clients that ask what changed (changes.go).
 	log *changeLog
 	// since is the cutoff for held messages; holdBusy holds the keys of
@@ -193,6 +197,8 @@ type Message struct {
 	// at the provider, shown in no folder (box ""), until a Read gives
 	// another result (hold.go).
 	held bool
+	// thread is the provider's ID for the message's thread, "" if unknown.
+	thread string
 }
 
 // account returns the account for login, once its saved state is
@@ -209,7 +215,7 @@ func (b *Engine) account(login string) *Account {
 	}
 	a = &Account{b: b, login: login, loaded: make(chan struct{}), boxes: map[string]*Mailbox{}, byID: map[uuid.UUID]*Message{}, delim: '/',
 		refs: map[string]int{}, orphans: map[string]int{}, opWake: make(chan struct{}, 1),
-		emails: map[string][]*Message{}, log: newChangeLog()}
+		emails: map[string][]*Message{}, threads: map[string]map[string]bool{}, threadOf: map[string]string{}, log: newChangeLog()}
 	a.log.exists = a.exists
 	if b.accounts == nil {
 		b.accounts = map[string]*Account{}
@@ -333,6 +339,7 @@ func (a *Account) restore(saved *savedState) {
 		m.tracker = imapserver.NewMailboxTracker(uint32(len(m.msgs)))
 		a.track(m.msgs, nil)
 	}
+	clear(a.log.touched) // loading changes nothing a client saw
 	a.ops = saved.ops
 	for _, o := range a.ops {
 		a.opSeq = max(a.opSeq, o.seq)
@@ -513,6 +520,7 @@ func (a *Account) newValidity() uint32 {
 // track updates the reference counts and the emails after messages were
 // added to folders and removed (a.mu held).
 func (a *Account) track(added, removed []*Message) {
+	defer a.rethread(added, removed)
 	for _, msg := range added {
 		a.refs[msg.key]++
 		delete(a.orphans, msg.key)
@@ -540,6 +548,8 @@ func (a *Account) exists(kind, id string) bool {
 		return a.emails[id] != nil
 	case KindMailbox:
 		return a.mailboxByID(id) != nil
+	case KindThread:
+		return a.threads[id] != nil
 	}
 	return false
 }
@@ -741,6 +751,7 @@ func (a *Account) resyncLocked(c Conn, name string, force bool) error {
 			m := a.boxes[name]
 			return m != nil && m.atP[u] != nil
 		},
+		Threadless: func() []imap.UID { return a.threadless(name) },
 	}
 	a.mu.Unlock()
 	// The account lock and the database are never held while waiting on
@@ -785,6 +796,11 @@ func (a *Account) resyncLocked(c Conn, name string, force bool) error {
 			a.setFlags(msg, f.Flags, nil, tx)
 		}
 	}
+	for u, t := range d.Threads {
+		if msg := m.atP[u]; msg != nil {
+			a.setThread(msg, t, tx)
+		}
+	}
 
 	fresh := slices.Clone(d.Fresh)
 	slices.SortFunc(fresh, func(x, y FreshMessage) int { return cmp.Compare(x.UID, y.UID) })
@@ -810,9 +826,10 @@ func (a *Account) resyncLocked(c Conn, name string, force bool) error {
 			if msg.pending == 0 {
 				a.setFlags(msg, f.Flags, nil, tx)
 			}
+			a.setThread(msg, f.Thread, tx)
 			continue
 		}
-		msg := &Message{id: uuid.NewV7(), flags: f.Flags, date: f.Date, key: key, direct: a.b.direct(f.Header)}
+		msg := &Message{id: uuid.NewV7(), flags: f.Flags, date: f.Date, key: key, direct: a.b.direct(f.Header), thread: f.Thread}
 		if key == "" {
 			msg.key = idKey(a.login, msg.id)
 		}

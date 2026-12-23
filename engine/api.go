@@ -406,7 +406,8 @@ func (a *Account) Copy(msgs []*Message, in, dest string) ([]Copied, uint32, erro
 		if msg.box == "" || (in != "" && msg.box != in) {
 			continue
 		}
-		c := &Message{id: uuid.NewV7(), origin: msg.id, flags: slices.Clone(msg.flags), date: msg.date, key: msg.key, direct: msg.direct}
+		c := &Message{id: uuid.NewV7(), origin: msg.id, flags: slices.Clone(msg.flags), date: msg.date, key: msg.key, direct: msg.direct,
+			thread: msg.thread}
 		a.byID[c.id] = c
 		a.show(dm, c, tx)
 		out = append(out, Copied{From: msg, To: c, FromUID: msg.uid, ToUID: c.uid})
@@ -637,7 +638,7 @@ func (a *Account) Capacity() int {
 // client sees does (lock held).
 func (a *Account) State() string { return a.log.state(a.log.modseq) }
 
-// Changes returns what changed in objects of kind (KindEmail,
+// Changes returns what changed in objects of kind (KindEmail, KindThread,
 // KindMailbox) since state, at most max (0 for no limit). It returns
 // ErrCannotCalculateChanges for a state it cannot answer from (lock held).
 func (a *Account) Changes(kind, since string, max int) (*Changes, error) {

@@ -330,7 +330,7 @@ func (c *call) store(data []byte, mailboxes map[jmap.ID]bool, keywords map[strin
 	if e := entries[msg]; e != nil {
 		size = e.Size
 	}
-	return map[string]any{"id": jmap.ID(id), "blobId": emailBlob(id), "threadId": threadID(id), "size": size}, nil
+	return map[string]any{"id": jmap.ID(id), "blobId": emailBlob(id), "threadId": threadOfUnlocked(a, id), "size": size}, nil
 }
 
 func emailImport(c *call) (any, error) {

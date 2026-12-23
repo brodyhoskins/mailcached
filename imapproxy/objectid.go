@@ -438,7 +438,11 @@ func (s *Session) emailIDs(uid imap.UID) (string, string, bool) {
 		return "", "", false
 	}
 	id := engine.EmailID(m.Msgs()[i].Key())
-	return id, "t" + id[1:], true
+	thread := a.ThreadOf(id)
+	if thread == "" {
+		thread = "t" + id[1:]
+	}
+	return id, thread, true
 }
 
 // mailboxID returns a folder's MAILBOXID; "" names the selected folder.
@@ -464,14 +468,18 @@ func (s *Session) uidsOf(id string, thread bool) []imap.UID {
 	if a == nil || m == nil {
 		return nil
 	}
-	if thread && strings.HasPrefix(id, "t") {
-		id = "e" + id[1:] // one email a thread
-	}
 	a.Lock()
 	defer a.Unlock()
+	want := map[string]bool{id: true}
+	if thread {
+		want = map[string]bool{}
+		for _, e := range a.Thread(id) {
+			want[e] = true
+		}
+	}
 	var out []imap.UID
 	for _, msg := range m.Msgs() {
-		if engine.EmailID(msg.Key()) == id {
+		if want[engine.EmailID(msg.Key())] {
 			out = append(out, msg.UID())
 		}
 	}

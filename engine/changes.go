@@ -28,6 +28,7 @@ import (
 const (
 	KindEmail   = "Email"
 	KindMailbox = "Mailbox"
+	KindThread  = "Thread"
 )
 
 // stamp is one object's place in the log: when it was created, last
@@ -55,7 +56,7 @@ type changeLog struct {
 }
 
 func newChangeLog() *changeLog {
-	return &changeLog{epoch: newEpoch(), entries: map[string]map[string]*stamp{KindEmail: {}, KindMailbox: {}},
+	return &changeLog{epoch: newEpoch(), entries: map[string]map[string]*stamp{KindEmail: {}, KindMailbox: {}, KindThread: {}},
 		touched: map[[2]string]bool{}, dirty: map[[2]string]bool{}, wake: make(chan struct{})}
 }
 

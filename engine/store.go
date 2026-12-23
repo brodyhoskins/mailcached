@@ -84,7 +84,8 @@ CREATE TABLE IF NOT EXISTS messages (
 	date    INTEGER NOT NULL,
 	key     TEXT NOT NULL,
 	direct  INTEGER NOT NULL,
-	held    INTEGER NOT NULL
+	held    INTEGER NOT NULL,
+	thread  TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS messages_key ON messages (key);
 CREATE TABLE IF NOT EXISTS ops (
@@ -374,7 +375,7 @@ func (s *Store) load(account, provider string) (*savedState, error) {
 		return nil, err
 	}
 
-	rows, err = db.Query(`SELECT id, box, uid, p_box, p_uid, origin, flags, date, key, direct, held FROM messages ORDER BY box, uid`)
+	rows, err = db.Query(`SELECT id, box, uid, p_box, p_uid, origin, flags, date, key, direct, held, thread FROM messages ORDER BY box, uid`)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +385,7 @@ func (s *Store) load(account, provider string) (*savedState, error) {
 		var uid, pUID uint32
 		var flags string
 		var date int64
-		if err := rows.Scan(&id, &m.box, &uid, &m.pBox, &pUID, &origin, &flags, &date, &m.key, &m.direct, &m.held); err != nil {
+		if err := rows.Scan(&id, &m.box, &uid, &m.pBox, &pUID, &origin, &flags, &date, &m.key, &m.direct, &m.held, &m.thread); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -870,11 +871,11 @@ func (t *storeTx) putMessage(m *Message) {
 	if m.origin != uuid.Nil() {
 		origin = m.origin[:]
 	}
-	t.exec(`INSERT INTO messages (id, box, uid, p_box, p_uid, origin, flags, date, key, direct, held) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	t.exec(`INSERT INTO messages (id, box, uid, p_box, p_uid, origin, flags, date, key, direct, held, thread) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET box = excluded.box, uid = excluded.uid, p_box = excluded.p_box,
 		p_uid = excluded.p_uid, origin = excluded.origin, flags = excluded.flags, date = excluded.date,
-		key = excluded.key, direct = excluded.direct, held = excluded.held`,
-		m.id[:], m.box, uint32(m.uid), m.pBox, uint32(m.pUID), origin, joinFlags(m.flags), m.date.Unix(), m.key, m.direct, m.held)
+		key = excluded.key, direct = excluded.direct, held = excluded.held, thread = excluded.thread`,
+		m.id[:], m.box, uint32(m.uid), m.pBox, uint32(m.pUID), origin, joinFlags(m.flags), m.date.Unix(), m.key, m.direct, m.held, m.thread)
 }
 
 func (t *storeTx) deleteMessage(m *Message) {

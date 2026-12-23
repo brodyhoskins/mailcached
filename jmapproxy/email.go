@@ -13,11 +13,26 @@ import (
 	"github.com/brodyhoskins/mailcached/internal/jmap"
 )
 
-// IDs: an email is "e" and a hash, its thread "t" and the same hash, the
+// IDs: an email is "e" and a hash, its thread "t" and a hash, the
 // whole message as a blob "b" and the same hash, and a part of it that
 // blob, "-", and its IMAP section with "-" for ".".
 
-func threadID(email string) string  { return "t" + email[1:] }
+// threadOf returns the thread ID of email (lock held). An email the
+// engine does not know yet, just stored, is a thread of its own.
+func threadOf(a *engine.Account, email string) string {
+	if t := a.ThreadOf(email); t != "" {
+		return t
+	}
+	return "t" + email[1:]
+}
+
+// threadOfUnlocked is threadOf, taking the lock.
+func threadOfUnlocked(a *engine.Account, email string) string {
+	a.Lock()
+	defer a.Unlock()
+	return threadOf(a, email)
+}
+
 func emailBlob(email string) string { return "b" + email[1:] }
 
 func partBlob(email jmap.ID, partID string) string {
@@ -41,6 +56,10 @@ type emailInfo struct {
 	mailboxes map[jmap.ID]bool
 	keywords  map[string]bool
 	received  time.Time
+	thread    string
+	// threadAll and threadSome are the keywords every email of the thread
+	// has, and those some email has.
+	threadAll, threadSome map[string]bool
 }
 
 func infoOf(a *engine.Account, id string) *emailInfo {
@@ -48,17 +67,41 @@ func infoOf(a *engine.Account, id string) *emailInfo {
 	if len(msgs) == 0 {
 		return nil
 	}
-	in := &emailInfo{id: id, msgs: slices.Clone(msgs), mailboxes: map[jmap.ID]bool{}, keywords: map[string]bool{},
-		received: msgs[0].Date()}
+	in := &emailInfo{id: id, msgs: slices.Clone(msgs), mailboxes: map[jmap.ID]bool{}, keywords: emailKeywords(a, id),
+		received: msgs[0].Date(), thread: threadOf(a, id)}
 	for _, m := range msgs {
 		if mb := a.Mailbox(m.Box()); mb != nil {
 			in.mailboxes[jmap.ID(mb.ID())] = true
 		}
-		for k := range keywordsOf(m.Flags()) {
-			in.keywords[k] = true
+	}
+	in.threadAll, in.threadSome = maps(in.keywords), maps(in.keywords)
+	for _, other := range a.Thread(in.thread) {
+		if other == id {
+			continue
+		}
+		kw := emailKeywords(a, other)
+		for k := range in.threadAll {
+			if !kw[k] {
+				delete(in.threadAll, k)
+			}
+		}
+		for k := range kw {
+			in.threadSome[k] = true
 		}
 	}
 	return in
+}
+
+// emailKeywords returns the keywords of email id: those of any of its
+// copies (lock held).
+func emailKeywords(a *engine.Account, id string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range a.Email(id) {
+		for k := range keywordsOf(m.Flags()) {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // Properties.
@@ -249,7 +292,7 @@ func emailObject(in *emailInfo, ct *content, props, bodyProps []string, args *jm
 		case "blobId":
 			out[p] = emailBlob(in.id)
 		case "threadId":
-			out[p] = threadID(in.id)
+			out[p] = in.thread
 		case "mailboxIds":
 			out[p] = in.mailboxes
 		case "keywords":
@@ -343,33 +386,26 @@ func threadGet(c *call) (any, error) {
 	resp := jmap.GetResponse[jmap.Thread]{AccountID: c.c.id, State: jmap.State(a.State()), List: []jmap.Thread{}, NotFound: []jmap.ID{}}
 	ids := args.IDs
 	if ids == nil {
-		for _, e := range a.EmailIDs() {
-			ids = append(ids, jmap.ID(threadID(e)))
+		for _, t := range a.ThreadIDs() {
+			ids = append(ids, jmap.ID(t))
 		}
 	}
 	for _, id := range ids {
-		if len(id) > 1 && id[0] == 't' && a.Email("e"+string(id[1:])) != nil {
-			resp.List = append(resp.List, jmap.Thread{ID: id, EmailIDs: []jmap.ID{jmap.ID("e" + string(id[1:]))}})
-		} else {
+		emails := a.Thread(string(id))
+		if emails == nil {
 			resp.NotFound = append(resp.NotFound, id)
+			continue
 		}
+		t := jmap.Thread{ID: id, EmailIDs: make([]jmap.ID, len(emails))}
+		for i, e := range emails {
+			t.EmailIDs[i] = jmap.ID(e)
+		}
+		resp.List = append(resp.List, t)
 	}
 	return resp, nil
 }
 
-func threadChanges(c *call) (any, error) {
-	r, err := changes(c, engine.KindEmail, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp := r.(jmap.ChangesResponse)
-	for _, l := range []*[]jmap.ID{&resp.Created, &resp.Updated, &resp.Destroyed} {
-		for i, id := range *l {
-			(*l)[i] = jmap.ID(threadID(string(id)))
-		}
-	}
-	return resp, nil
-}
+func threadChanges(c *call) (any, error) { return changes(c, engine.KindThread, nil) }
 
 // --- Email/query -----------------------------------------------------------
 
@@ -437,13 +473,14 @@ func matchEmail(f *jmap.EmailFilter, in *emailInfo, ct *content) bool {
 	if f.After != nil && in.received.Before(*f.After) {
 		return false
 	}
-	for _, k := range []string{f.HasKeyword, f.AllInThreadHaveKeyword, f.SomeInThreadHaveKeyword} {
-		if k != "" && !in.keywords[strings.ToLower(k)] {
+	for k, set := range map[string]map[string]bool{f.HasKeyword: in.keywords, f.AllInThreadHaveKeyword: in.threadAll,
+		f.SomeInThreadHaveKeyword: in.threadSome} {
+		if k != "" && !set[strings.ToLower(k)] {
 			return false
 		}
 	}
-	for _, k := range []string{f.NotKeyword, f.NoneInThreadHaveKeyword} {
-		if k != "" && in.keywords[strings.ToLower(k)] {
+	for k, set := range map[string]map[string]bool{f.NotKeyword: in.keywords, f.NoneInThreadHaveKeyword: in.threadSome} {
+		if k != "" && set[strings.ToLower(k)] {
 			return false
 		}
 	}
@@ -582,7 +619,11 @@ func emailQuery(c *call) (any, error) {
 				d = cmp.Compare(loaded[x.id].entry.Size, loaded[y.id].entry.Size)
 			case "hasKeyword", "allInThreadHaveKeyword", "someInThreadHaveKeyword":
 				k := strings.ToLower(s.Keyword)
-				d = cmp.Compare(boolInt(x.keywords[k]), boolInt(y.keywords[k]))
+				set := func(in *emailInfo) map[string]bool {
+					return map[string]map[string]bool{"hasKeyword": in.keywords, "allInThreadHaveKeyword": in.threadAll,
+						"someInThreadHaveKeyword": in.threadSome}[s.Property]
+				}
+				d = cmp.Compare(boolInt(set(x)[k]), boolInt(set(y)[k]))
 			default:
 				d = cmp.Compare(sortKey(x, s.Property), sortKey(y, s.Property))
 			}
@@ -595,6 +636,14 @@ func emailQuery(c *call) (any, error) {
 		}
 		return cmp.Compare(x.id, y.id)
 	})
+	if args.CollapseThreads {
+		seen := map[string]bool{}
+		infos = slices.DeleteFunc(infos, func(in *emailInfo) bool {
+			dup := seen[in.thread]
+			seen[in.thread] = true
+			return dup
+		})
+	}
 	ids := make([]jmap.ID, len(infos))
 	for i, in := range infos {
 		ids[i] = jmap.ID(in.id)

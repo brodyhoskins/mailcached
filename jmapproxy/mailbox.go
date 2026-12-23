@@ -122,18 +122,19 @@ func parentOf(a *engine.Account, m *engine.Mailbox) (*engine.Mailbox, string) {
 
 // mailboxOf describes a folder (lock held).
 func mailboxOf(a *engine.Account, m *engine.Mailbox) jmap.Mailbox {
-	seen := map[string]bool{}
-	unread := map[string]bool{}
+	seen, unread := map[string]bool{}, map[string]bool{}
+	threads, unreadThreads := map[string]bool{}, map[string]bool{}
 	for _, msg := range m.Msgs() {
 		id := engine.EmailID(msg.Key())
-		seen[id] = true
+		t := threadOf(a, id)
+		seen[id], threads[t] = true, true
 		if !engine.HasFlag(msg.Flags(), imap.FlagSeen) {
-			unread[id] = true
+			unread[id], unreadThreads[t] = true, true
 		}
 	}
 	out := jmap.Mailbox{
 		ID: jmap.ID(m.ID()), Role: roleOf(m), TotalEmails: len(seen), UnreadEmails: len(unread),
-		TotalThreads: len(seen), UnreadThreads: len(unread), MyRights: jmap.AllRights, IsSubscribed: m.Subscribed(),
+		TotalThreads: len(threads), UnreadThreads: len(unreadThreads), MyRights: jmap.AllRights, IsSubscribed: m.Subscribed(),
 	}
 	if !m.Selectable() {
 		out.MyRights = jmap.MailboxRights{MayCreateChild: true, MayRename: true, MayDelete: true}

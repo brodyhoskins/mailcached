@@ -128,6 +128,9 @@ type SyncState struct {
 	// Known reports whether the proxy knows the message with the
 	// provider's UID u. It takes the account lock.
 	Known func(u imap.UID) bool
+	// Threadless returns the provider's UIDs of known messages with no
+	// thread, for a provider that has threads. It takes the account lock.
+	Threadless func() []imap.UID
 }
 
 // Delta is what changed in a folder at the provider.
@@ -153,6 +156,8 @@ type Delta struct {
 	FolderFlags, PermanentFlags []imap.Flag
 	// FullFlags says every flag was compared.
 	FullFlags bool
+	// Threads are the threads of known messages that had none.
+	Threads map[imap.UID]string
 }
 
 // FlagUpdate is the flags a known message has now.
@@ -170,4 +175,7 @@ type FreshMessage struct {
 	// Header is the message's header, or at least the fields NewProvider
 	// was given (Message-ID and those the Transform needs).
 	Header []byte
+	// Thread is the provider's ID for the message's thread, "" if it has
+	// none. Messages with the same Thread are one thread.
+	Thread string
 }
