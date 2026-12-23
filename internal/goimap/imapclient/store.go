@@ -42,3 +42,38 @@ func (c *Client) Store(numSet imap.NumSet, store *imap.StoreFlags, options *imap
 	enc.end()
 	return cmd
 }
+
+// StoreGmailLabels sends a STORE X-GM-LABELS, Gmail's X-GM-EXT-1
+// extension. A label starting with "\" is a system label, such as
+// "\Inbox"; any other is a mailbox name. Unless silent, the server
+// returns the updated labels.
+func (c *Client) StoreGmailLabels(numSet imap.NumSet, op imap.StoreFlagsOp, labels []string, silent bool) *FetchCommand {
+	cmd := &FetchCommand{
+		numSet: numSet,
+		msgs:   make(chan *FetchMessageData, 128),
+	}
+	enc := c.beginCommand(uidCmdName("STORE", imapwire.NumSetKind(numSet)), cmd)
+	enc.SP().NumSet(numSet).SP()
+	switch op {
+	case imap.StoreFlagsSet:
+	case imap.StoreFlagsAdd:
+		enc.Special('+')
+	case imap.StoreFlagsDel:
+		enc.Special('-')
+	default:
+		panic(fmt.Errorf("imapclient: unknown store flags op: %v", op))
+	}
+	enc.Atom("X-GM-LABELS")
+	if silent {
+		enc.Atom(".SILENT")
+	}
+	enc.SP().List(len(labels), func(i int) {
+		if l := labels[i]; len(l) > 0 && l[0] == '\\' {
+			enc.Flag(imap.Flag(l))
+		} else {
+			enc.Mailbox(l)
+		}
+	})
+	enc.end()
+	return cmd
+}

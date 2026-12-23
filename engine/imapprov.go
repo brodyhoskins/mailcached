@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,6 +49,12 @@ type imapProvider struct {
 	srcs        []*imapSource // where connections leave from
 	reaper      *time.Timer   // closes connections idle too long
 	logTimer    *time.Timer   // reports the changes to the log
+
+	// gm is Gmail mode's state (gmail.go); nil when it is off.
+	gm atomic.Pointer[gmailState]
+	// listed is set by the first List, which tells whether Gmail mode
+	// is on.
+	listed atomic.Bool
 }
 
 // imapSource is one place connections to the provider leave from: an
@@ -795,6 +802,8 @@ func (pc *imapConn) List() ([]FolderInfo, error) {
 		}
 		out = append(out, f)
 	}
+	pc.p.noteFolders(c, out)
+	pc.p.listed.Store(true)
 	return out, nil
 }
 
@@ -845,6 +854,14 @@ func gmailThread(id uint64) string {
 // others (with CONDSTORE, or all of them every fullFlagInterval), and,
 // when the counts disagree, every UID.
 func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
+	if !pc.p.listed.Load() {
+		if _, err := pc.List(); err != nil {
+			return nil, err
+		}
+	}
+	if g := pc.gmail(name); g != nil {
+		return pc.gmailSync(g, name, st)
+	}
 	c := pc.c
 	condstore := c.Caps().Has(imap.CapCondStore)
 	s, err := c.Status(name, &imap.StatusOptions{
@@ -973,7 +990,7 @@ func (pc *imapConn) Sync(name string, st SyncState) (*Delta, error) {
 // --- Messages -------------------------------------------------------------
 
 func (pc *imapConn) FetchFull(name string, uids []imap.UID, each func(uid imap.UID, raw []byte)) error {
-	if err := pc.sel(name, true); err != nil {
+	if err := pc.sel(pc.real(name), true); err != nil {
 		return err
 	}
 	section := &imap.FetchItemBodySection{Peek: true}
@@ -998,7 +1015,7 @@ func (pc *imapConn) FetchFull(name string, uids []imap.UID, each func(uid imap.U
 // FetchSections asks for the sections as they are. A Binary section
 // from a provider without BINARY is asked as BODY[part] and decoded here.
 func (pc *imapConn) FetchSections(name string, uids []imap.UID, secs []Section, each func(uid imap.UID, i int, data []byte)) error {
-	if err := pc.sel(name, true); err != nil {
+	if err := pc.sel(pc.real(name), true); err != nil {
 		return err
 	}
 	binary := pc.c.Caps().Has(imap.CapBinary)
@@ -1065,21 +1082,31 @@ func (pc *imapConn) FetchSections(name string, uids []imap.UID, secs []Section, 
 // Search asks the provider. Text criteria in a non-ASCII charset go as
 // UTF-8.
 func (pc *imapConn) Search(name string, c *imap.SearchCriteria) ([]imap.UID, error) {
-	if err := pc.sel(name, true); err != nil {
+	if err := pc.sel(pc.real(name), true); err != nil {
 		return nil, err
 	}
 	res, err := pc.c.UIDSearch(c, nil).Wait()
 	if err != nil {
 		return nil, err
 	}
-	return res.AllUIDs(), nil
+	uids := res.AllUIDs()
+	if g := pc.gmail(name); g != nil {
+		// All Mail's results, cut to the view's.
+		g.mu.Lock()
+		uids = slices.DeleteFunc(uids, func(u imap.UID) bool {
+			m := g.msgs[u]
+			return m == nil || !g.in(m, name)
+		})
+		g.mu.Unlock()
+	}
+	return uids, nil
 }
 
 // headerSection is the header asked of the provider for a header entry.
 var headerSection = &imap.FetchItemBodySection{Specifier: imap.PartSpecifierHeader, Peek: true}
 
 func (pc *imapConn) FetchHeaders(name string, uids []imap.UID) (map[imap.UID]*HeaderEntry, error) {
-	if err := pc.sel(name, true); err != nil {
+	if err := pc.sel(pc.real(name), true); err != nil {
 		return nil, err
 	}
 	opts := &imap.FetchOptions{UID: true, RFC822Size: true,
@@ -1102,7 +1129,7 @@ func (pc *imapConn) FetchHeaders(name string, uids []imap.UID) (map[imap.UID]*He
 
 // Store is not silent, so every reply carries FLAGS.
 func (pc *imapConn) Store(name string, uids []imap.UID, op imap.StoreFlagsOp, flags []imap.Flag) (map[imap.UID][]imap.Flag, error) {
-	if err := pc.sel(name, false); err != nil {
+	if err := pc.sel(pc.real(name), false); err != nil {
 		return nil, err
 	}
 	res, err := pc.c.Store(imap.UIDSetNum(uids...), &imap.StoreFlags{Op: op, Flags: flags}, nil).Collect()
@@ -1118,6 +1145,13 @@ func (pc *imapConn) Store(name string, uids []imap.UID, op imap.StoreFlagsOp, fl
 }
 
 func (pc *imapConn) Copy(name string, uids []imap.UID, dest string) (map[imap.UID]imap.UID, error) {
+	if out, ok, err := pc.gmailCopy(name, uids, dest, false); ok {
+		return out, err
+	}
+	return pc.copy(name, uids, dest)
+}
+
+func (pc *imapConn) copy(name string, uids []imap.UID, dest string) (map[imap.UID]imap.UID, error) {
 	if err := pc.sel(name, true); err != nil {
 		return nil, err
 	}
@@ -1131,6 +1165,13 @@ func (pc *imapConn) Copy(name string, uids []imap.UID, dest string) (map[imap.UI
 // Move uses MOVE, or else COPY, STORE \Deleted and UID EXPUNGE of just
 // these messages.
 func (pc *imapConn) Move(name string, uids []imap.UID, dest string) (map[imap.UID]imap.UID, error) {
+	if out, ok, err := pc.gmailCopy(name, uids, dest, true); ok {
+		return out, err
+	}
+	return pc.move(name, uids, dest)
+}
+
+func (pc *imapConn) move(name string, uids []imap.UID, dest string) (map[imap.UID]imap.UID, error) {
 	if err := pc.sel(name, false); err != nil {
 		return nil, err
 	}
@@ -1161,8 +1202,12 @@ func (pc *imapConn) Move(name string, uids []imap.UID, dest string) (map[imap.UI
 }
 
 // Expunge sets \Deleted first, as a flag change of the client's may not
-// have reached the provider.
+// have reached the provider. From a label folder in Gmail mode it removes
+// the label.
 func (pc *imapConn) Expunge(name string, uids []imap.UID) error {
+	if g := pc.gmail(name); g != nil && pc.real(name) != name {
+		return pc.gmailLabels(g, uids, imap.StoreFlagsDel, name)
+	}
 	if err := pc.sel(name, false); err != nil {
 		return err
 	}
@@ -1187,7 +1232,17 @@ func (pc *imapConn) exactExpunge() bool {
 	return pc.c.Caps().Has(imap.CapUIDPlus) || pc.c.Caps().Has(imap.CapIMAP4rev2)
 }
 
+// Append to a label folder in Gmail mode says no UID: the one there is
+// not All Mail's.
 func (pc *imapConn) Append(name string, data []byte, opts *imap.AppendOptions) (imap.UID, uint32, error) {
+	if pc.gmail(name) != nil && pc.real(name) != name {
+		_, _, err := pc.append(name, data, opts)
+		return 0, 0, err
+	}
+	return pc.append(name, data, opts)
+}
+
+func (pc *imapConn) append(name string, data []byte, opts *imap.AppendOptions) (imap.UID, uint32, error) {
 	cmd := pc.c.Append(name, int64(len(data)), opts)
 	_, werr := cmd.Write(data)
 	cerr := cmd.Close()
@@ -1356,7 +1411,7 @@ func (w *imapWatch) Wait(ctx context.Context, d time.Duration, changed, wake <-c
 		return up, err
 	}
 	names, all, list := w.tap.take()
-	up.All, up.List = all, list
+	up.All, up.List = up.All || all, list
 	for _, n := range names {
 		if n != "INBOX" {
 			up.Names = append(up.Names, n)
@@ -1366,10 +1421,14 @@ func (w *imapWatch) Wait(ctx context.Context, d time.Duration, changed, wake <-c
 }
 
 func (w *imapWatch) wait(ctx context.Context, d time.Duration, changed, wake <-chan struct{}) (Wakeup, error) {
-	inbox := Wakeup{Names: []string{"INBOX"}}
-	// The sync selects only when something changed; IDLE needs INBOX.
-	if w.selected != "INBOX" {
-		if err := w.sel("INBOX", true); err != nil {
+	box, inbox := "INBOX", Wakeup{Names: []string{"INBOX"}}
+	if g := w.gmail("INBOX"); g != nil {
+		// All Mail has every label's new mail.
+		box, inbox = w.real("INBOX"), Wakeup{All: true}
+	}
+	// The sync selects only when something changed; IDLE needs a folder.
+	if w.selected != box {
+		if err := w.sel(box, true); err != nil {
 			return Wakeup{}, err
 		}
 	}

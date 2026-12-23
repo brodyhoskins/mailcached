@@ -54,3 +54,34 @@ func TestFetchGmail(t *testing.T) {
 		t.Errorf("labels %q, want %q", m.GmailLabels, want)
 	}
 }
+
+func TestStoreGmailLabels(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+	client := imapclient.New(clientConn, nil)
+	defer client.Close()
+
+	gotCmd := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(serverConn)
+		serverConn.Write([]byte("* OK [CAPABILITY IMAP4rev1 X-GM-EXT-1] ready\r\n"))
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		gotCmd <- line
+		tag, _, _ := strings.Cut(line, " ")
+		serverConn.Write([]byte("* 1 FETCH (X-GM-LABELS (\\Inbox Work) UID 7)\r\n" + tag + " OK done\r\n"))
+	}()
+
+	msgs, err := client.StoreGmailLabels(imap.UIDSetNum(7), imap.StoreFlagsAdd, []string{"\\Inbox", "Work", "With space"}, false).Collect()
+	if err != nil {
+		t.Fatalf("StoreGmailLabels() = %v", err)
+	}
+	if cmd := <-gotCmd; !strings.HasSuffix(cmd, `UID STORE 7 +X-GM-LABELS (\Inbox "Work" "With space")`+"\r\n") {
+		t.Errorf("command %q", cmd)
+	}
+	if len(msgs) != 1 || msgs[0].UID != 7 || !reflect.DeepEqual(msgs[0].GmailLabels, []string{"\\Inbox", "Work"}) {
+		t.Errorf("got %+v", msgs)
+	}
+}
