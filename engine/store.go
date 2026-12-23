@@ -53,6 +53,10 @@ type accountDB struct {
 	w, r *sql.DB
 }
 
+// storeSchema is the latest schema, which a new database gets. A change
+// to it needs a step in migrations that makes the same change to an
+// older database.
+//
 // A message's row keeps its place twice: where clients see it (box, uid)
 // and where the provider has it (p_box, p_uid). They differ while a queued
 // change has not reached the provider.
@@ -262,31 +266,66 @@ func warm(path string) {
 	_, _ = io.Copy(io.Discard, f)
 }
 
-// schemaVersion is the version of storeSchema. Until the first release
-// there is one schema, version 1: a change to it is made in storeSchema.
-// A new table is created in an old database when it opens (IF NOT
-// EXISTS); any other change needs the old database deleted by hand.
-const schemaVersion = 1
+// migrations bring a database from one version to the next: migrations[0]
+// takes version 1 to 2, and so on. Each runs in the transaction that sets
+// the new version. Never change a step that shipped: add one.
+var migrations = []func(tx *sql.Tx) error{
+	// 2: messages.thread (#54).
+	func(tx *sql.Tx) error { return addColumn(tx, "messages", "thread", "TEXT NOT NULL DEFAULT ''") },
+}
 
-// initSchema creates the tables of a new database. A database of another
-// version is refused: it is never changed or emptied.
+// schemaVersion is the version storeSchema is at.
+var schemaVersion = 1 + len(migrations)
+
+// initSchema creates the tables of a new database and migrates an older
+// one. A database from a newer build is refused, and never changed.
 func initSchema(db *sql.DB) error {
 	var v int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
 		return err
 	}
-	switch v {
-	case 0:
+	switch {
+	case v == 0:
 		if _, err := db.Exec(storeSchema); err != nil {
 			return err
 		}
 		_, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
-	case schemaVersion:
-		_, err := db.Exec(storeSchema)
+	case v > schemaVersion:
+		return fmt.Errorf("cache database has schema version %d, newer than this build's %d: run a newer mailcached", v, schemaVersion)
+	}
+	tx, err := db.Begin()
+	if err != nil {
 		return err
 	}
-	return fmt.Errorf("cache database has schema version %d, this build uses %d: delete the account's cache folder", v, schemaVersion)
+	defer tx.Rollback()
+	for i := v; i < schemaVersion; i++ {
+		if err := migrations[i-1](tx); err != nil {
+			return fmt.Errorf("migrating the cache database to version %d: %w", i+1, err)
+		}
+	}
+	// Tables new since version 1 that a database may lack (IF NOT EXISTS).
+	if _, err := tx.Exec(storeSchema); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// addColumn adds a column to a table, unless it is there already: a
+// version 1 database made by an unreleased build may have it.
+func addColumn(tx *sql.Tx, table, column, decl string) error {
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return nil
+	}
+	_, err := tx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl))
+	return err
 }
 
 // storedMailbox is a mailbox as loaded from the store.

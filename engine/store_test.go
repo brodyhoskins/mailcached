@@ -3,35 +3,44 @@ package engine
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-// TestSchemaVersion checks that a new database gets schemaVersion, and
-// that a database of another version is refused and left as it is.
-func TestSchemaVersion(t *testing.T) {
+func openTestDB(t *testing.T) *sql.DB {
+	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "state.sqlite3"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1)
-	version := func() int {
-		var v int
-		if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
-			t.Fatal(err)
-		}
-		return v
+	return db
+}
+
+func userVersion(t *testing.T, db *sql.DB) int {
+	t.Helper()
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		t.Fatal(err)
 	}
+	return v
+}
+
+// TestSchemaVersion checks that a new database gets schemaVersion, and
+// that a database of a newer version is refused and left as it is.
+func TestSchemaVersion(t *testing.T) {
+	db := openTestDB(t)
 	if err := initSchema(db); err != nil {
 		t.Fatal(err)
 	}
-	if v := version(); v != schemaVersion {
+	if v := userVersion(t, db); v != schemaVersion {
 		t.Fatalf("new database has version %d, want %d", v, schemaVersion)
 	}
 	if err := initSchema(db); err != nil {
 		t.Fatalf("second open: %v", err)
 	}
-	// A version 1 database from before a new table gets it on open.
+	// A database from before a new table gets it on open.
 	if _, err := db.Exec(`DROP TABLE reads`); err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +54,44 @@ func TestSchemaVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := initSchema(db); err == nil {
-		t.Fatal("database of another version was not refused")
+		t.Fatal("database of a newer version was not refused")
 	}
 	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM meta`).Scan(&n); err != nil || n != 1 || version() != 99 {
-		t.Fatalf("refused database changed: rows=%d version=%d err=%v", n, version(), err)
+	if err := db.QueryRow(`SELECT count(*) FROM meta`).Scan(&n); err != nil || n != 1 || userVersion(t, db) != 99 {
+		t.Fatalf("refused database changed: rows=%d version=%d err=%v", n, userVersion(t, db), err)
+	}
+}
+
+// TestMigrateV1 checks that a version 1 database, from before
+// messages.thread, is migrated with its rows kept.
+func TestMigrateV1(t *testing.T) {
+	v1 := strings.Replace(storeSchema, ",\n\tthread  TEXT NOT NULL\n", "\n", 1)
+	if v1 == storeSchema {
+		t.Fatal("could not make the version 1 schema")
+	}
+	db := openTestDB(t)
+	if _, err := db.Exec(v1 + `PRAGMA user_version = 1;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO messages (id, box, uid, p_box, p_uid, origin, flags, date, key, direct, held)
+		VALUES (x'01', 'INBOX', 1, 'INBOX', 1, NULL, '', 0, 'k', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if v := userVersion(t, db); v != schemaVersion {
+		t.Fatalf("migrated database has version %d, want %d", v, schemaVersion)
+	}
+	var key, thread string
+	if err := db.QueryRow(`SELECT key, thread FROM messages`).Scan(&key, &thread); err != nil || key != "k" || thread != "" {
+		t.Fatalf("migrated row: key %q thread %q err %v", key, thread, err)
+	}
+	// A version 1 database that has the column already migrates too.
+	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := initSchema(db); err != nil {
+		t.Fatalf("second migration: %v", err)
 	}
 }
