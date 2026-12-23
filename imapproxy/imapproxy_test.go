@@ -14,13 +14,13 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 
 	"github.com/brodyhoskins/mailcached/config"
 
 	"github.com/brodyhoskins/mailcached/engine"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 )
 
 const password = "correct horse"

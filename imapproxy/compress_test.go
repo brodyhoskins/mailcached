@@ -20,9 +20,9 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/brodyhoskins/mailcached/engine"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 	"github.com/brodyhoskins/mailcached/internal/imapraw"
 	"github.com/brodyhoskins/mailcached/internal/inflate"
 	"io"

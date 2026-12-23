@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 
 	"context"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"github.com/brodyhoskins/mailcached/engine"
 	"github.com/brodyhoskins/mailcached/imapproxy"
 	"github.com/brodyhoskins/mailcached/internal/enginetest"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 	"github.com/brodyhoskins/mailcached/internal/sealtest"
 	"github.com/brodyhoskins/mailcached/smtpproxy"
 	"github.com/emersion/go-sasl"

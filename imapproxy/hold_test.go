@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/brodyhoskins/mailcached/engine"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 )
 
 // holder is the sealer, but while locked it holds what it would open, and
