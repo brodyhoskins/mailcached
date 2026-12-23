@@ -38,6 +38,15 @@ type objectIDs interface {
 	// uidsOf returns the UIDs in the selected folder of the messages with
 	// EMAILID (or, with thread, THREADID) id.
 	uidsOf(id string, thread bool) []imap.UID
+	// gmailIDs returns the X-GM-MSGID, X-GM-THRID and X-GM-LABELS of the
+	// message with UID uid in the selected folder (gmail.go).
+	gmailIDs(uid imap.UID) (msgID, thrID uint64, labels []string, ok bool)
+	// uidsOfGmail returns the UIDs in the selected folder of the messages
+	// with X-GM-MSGID (or, with thread, X-GM-THRID) n.
+	uidsOfGmail(n uint64, thread bool) []imap.UID
+	// uidsWithLabel returns the UIDs in the selected folder of the
+	// messages with a label.
+	uidsWithLabel(label string) []imap.UID
 	// CONDSTORE (condstore.go).
 	condStore
 }
@@ -54,13 +63,19 @@ type objectState struct {
 	// condstore is set once the client enabled CONDSTORE (RFC 7162
 	// section 3.1): every FETCH with FLAGS then carries MODSEQ.
 	condstore bool
+	// labelOps are the STORE X-GM-LABELS waiting for Session.Store, by
+	// placeholder flag (gmail.go).
+	labelOps map[string]*labelOp
+	labelN   int
 }
 
 // objectCmd is a command the wrapper changed.
 type objectCmd struct {
 	kind          string // "fetch", "status", "select", "create", "enable", "search", "store"
 	email, thread bool   // fetch: the items asked for
-	name          string // create: the folder
+	// fetch: X-GM-MSGID, X-GM-THRID, X-GM-LABELS asked for (gmail.go).
+	gmMsgID, gmThrID, gmLabels bool
+	name                       string // create: the folder
 	// CONDSTORE: fetch: MODSEQ asked for, CHANGEDSINCE; status:
 	// MAILBOXID, HIGHESTMODSEQ asked for; search: MODSEQ searched, by UID;
 	// store: the MODIFIED set.
@@ -86,7 +101,7 @@ func (o *objectState) setSession(ids objectIDs) {
 
 var (
 	objCmdRe    = regexp.MustCompile(`(?i)^(\S+) (?:(UID) )?(FETCH|STATUS|SELECT|EXAMINE|CREATE|SEARCH|ENABLE|STORE)\b`)
-	objFetchRe  = regexp.MustCompile(`(?i)\b(EMAILID|THREADID|MODSEQ)\b`)
+	objFetchRe  = regexp.MustCompile(`(?i)\b(EMAILID|THREADID|MODSEQ|X-GM-MSGID|X-GM-THRID|X-GM-LABELS)(?:\b|$)`)
 	objStatusRe = regexp.MustCompile(`(?i)\b(MAILBOXID|HIGHESTMODSEQ)\b`)
 	objSearchRe = regexp.MustCompile(`(?i)\b(EMAILID|THREADID) ([A-Za-z0-9_-]{1,255})\b`)
 )
@@ -126,11 +141,17 @@ func (o *objectState) command(line []byte) []byte {
 			case "MODSEQ":
 				c.modseq = true
 				o.condstore = true
+			case "X-GM-MSGID":
+				c.gmMsgID = true
+			case "X-GM-THRID":
+				c.gmThrID = true
+			case "X-GM-LABELS":
+				c.gmLabels = true
 			}
 			// UID in its place: every response then names its message.
 			rest = append(rest[:loc[0]:loc[0]], append([]byte("UID"), rest[loc[1]:]...)...)
 		}
-		if !c.email && !c.thread && !c.modseq {
+		if !c.email && !c.thread && !c.modseq && !c.gmMsgID && !c.gmThrID && !c.gmLabels {
 			return line
 		}
 		o.tags[tag] = c
@@ -166,6 +187,9 @@ func (o *objectState) command(line []byte) []byte {
 			o.tags[tag] = &objectCmd{kind: "enable"}
 		}
 	case "STORE":
+		if out, ok := o.gmailStore(tag, line[:len(m[0])], rest); ok {
+			return out
+		}
 		return o.store(tag, m[2] != nil, line[:len(m[0])], rest)
 	case "CREATE":
 		o.tags[tag] = &objectCmd{kind: "create", name: firstArg(rest)}
@@ -200,6 +224,7 @@ func (o *objectState) command(line []byte) []byte {
 			}
 			rest = append(rest[:loc[0]:loc[0]], append([]byte("UID "+set), rest[loc[1]:]...)...)
 		}
+		rest = gmailSearch(ids, rest)
 		return append(append([]byte{}, line[:len(m[0])]...), rest...)
 	}
 	return line
@@ -272,7 +297,7 @@ var (
 func (o *objectState) response(line []byte) []byte {
 	if m := capListRe.FindIndex(line); m != nil && !bytes.Contains(line, []byte("OBJECTID")) && o.session() != nil {
 		// go-imap lists only what it does itself.
-		return append(append(append([]byte{}, line[:m[1]]...), "OBJECTID "+capNotify+" "+capCondStore+" "...), line[m[1]:]...)
+		return append(append(append([]byte{}, line[:m[1]]...), "OBJECTID "+capNotify+" "+capCondStore+" "+capGmail+" "...), line[m[1]:]...)
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -291,7 +316,7 @@ func (o *objectState) response(line []byte) []byte {
 			head = head[:n]
 		}
 		var add string
-		if c != nil && (c.email || c.thread) {
+		if c != nil && (c.email || c.thread || c.gmMsgID || c.gmThrID || c.gmLabels) {
 			if um := fetchUIDRe.FindSubmatch(head); um != nil {
 				uid, _ := strconv.ParseUint(string(um[1]), 10, 32)
 				if email, thread, ok := ids.emailIDs(imap.UID(uid)); ok {
@@ -302,6 +327,7 @@ func (o *objectState) response(line []byte) []byte {
 						add += "THREADID (" + thread + ") "
 					}
 				}
+				add += gmailItems(ids, c, imap.UID(uid))
 			}
 		}
 		// MODSEQ: asked for, or with FLAGS once CONDSTORE is on.
