@@ -7,10 +7,10 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/brodyhoskins/mailcached/config"
 	"github.com/brodyhoskins/mailcached/internal/enginetest"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 )
 
 func changesOf(t *testing.T, a *Account, kind, since string) *Changes {

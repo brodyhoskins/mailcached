@@ -38,6 +38,8 @@ jobs:
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
+      - name: go-imap copy matches upstream plus patches
+        run: make go-imap && git diff --exit-code && test -z "$(git status --porcelain internal/goimap)"
       - run: go test -race ./...
 
 name: CI

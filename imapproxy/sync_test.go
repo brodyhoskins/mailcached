@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 
 	"github.com/brodyhoskins/mailcached/config"
 	"github.com/brodyhoskins/mailcached/engine"
 	"github.com/brodyhoskins/mailcached/internal/enginetest"
+	"github.com/brodyhoskins/mailcached/internal/goimap/imapclient"
 )
 
 // TestSyncPrefetchesNewMail checks that the background sync runs after a
