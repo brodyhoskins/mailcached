@@ -980,7 +980,7 @@ func (c *Client) readResponseData(typ string) error {
 		return c.handleExists(num)
 	case "RECENT":
 		// ignore
-	case "LIST":
+	case "LIST", "LSUB":
 		if !c.dec.ExpectSP() {
 			return c.dec.Err()
 		}

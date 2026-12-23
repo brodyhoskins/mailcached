@@ -34,6 +34,12 @@ func Listen(t testing.TB) net.Listener {
 // and the user. wrap, if not nil, wraps its listener.
 func IMAP(t testing.TB, log *slog.Logger, wrap func(net.Listener) net.Listener) (string, *imapmemserver.User) {
 	t.Helper()
+	return IMAPCaps(t, log, wrap, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapIMAP4rev2: {}})
+}
+
+// IMAPCaps is IMAP with the given capabilities.
+func IMAPCaps(t testing.TB, log *slog.Logger, wrap func(net.Listener) net.Listener, caps imap.CapSet) (string, *imapmemserver.User) {
+	t.Helper()
 	mem := imapmemserver.New()
 	u := imapmemserver.NewUser(User, Password)
 	if err := u.Create("INBOX", nil); err != nil {
@@ -44,7 +50,7 @@ func IMAP(t testing.TB, log *slog.Logger, wrap func(net.Listener) net.Listener) 
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return mem.NewSession(), nil, nil
 		},
-		Caps:         imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapIMAP4rev2: {}},
+		Caps:         caps,
 		InsecureAuth: true,
 		Logger:       logger{log},
 	})

@@ -1,0 +1,71 @@
+diff -ruN a/imapclient/client.go b/imapclient/client.go
+--- a/imapclient/client.go
++++ b/imapclient/client.go
+@@ -980,7 +980,7 @@
+ 		return c.handleExists(num)
+ 	case "RECENT":
+ 		// ignore
+-	case "LIST":
++	case "LIST", "LSUB":
+ 		if !c.dec.ExpectSP() {
+ 			return c.dec.Err()
+ 		}
+diff -ruN a/imapclient/list.go b/imapclient/list.go
+--- a/imapclient/list.go
++++ b/imapclient/list.go
+@@ -89,6 +89,21 @@
+ 	return cmd
+ }
+ 
++// Lsub sends an LSUB command, which lists subscribed mailboxes on servers
++// without IMAP4rev2 or LIST-EXTENDED.
++//
++// LSUB replies use the LIST data format. A mailbox with the \Noselect
++// attribute is not subscribed itself but has subscribed children.
++//
++// The caller must fully consume the ListCommand.
++func (c *Client) Lsub(ref, pattern string) *ListCommand {
++	cmd := &ListCommand{mailboxes: make(chan *imap.ListData, 64)}
++	enc := c.beginCommand("LSUB", cmd)
++	enc.SP().Mailbox(ref).SP().Mailbox(pattern)
++	enc.end()
++	return cmd
++}
++
+ func (c *Client) handleList() error {
+ 	data, err := readList(c.dec)
+ 	if err != nil {
+diff -ruN a/imapclient/list_test.go b/imapclient/list_test.go
+--- a/imapclient/list_test.go
++++ b/imapclient/list_test.go
+@@ -40,3 +40,30 @@
+ 		t.Errorf("got %#v but want %#v", mbox, want)
+ 	}
+ }
++
++func TestLsub(t *testing.T) {
++	client, server := newClientServerPair(t, imap.ConnStateAuthenticated)
++	defer client.Close()
++	defer server.Close()
++
++	for _, name := range []string{"Sub", "Unsub"} {
++		if err := client.Create(name, nil).Wait(); err != nil {
++			t.Fatalf("Create(%q) = %v", name, err)
++		}
++	}
++	if err := client.Subscribe("Sub").Wait(); err != nil {
++		t.Fatalf("Subscribe() = %v", err)
++	}
++
++	mailboxes, err := client.Lsub("", "*").Collect()
++	if err != nil {
++		t.Fatalf("Lsub() = %v", err)
++	}
++	var names []string
++	for _, mbox := range mailboxes {
++		names = append(names, mbox.Mailbox)
++	}
++	if !reflect.DeepEqual(names, []string{"Sub"}) {
++		t.Errorf("Lsub() = %v, want [Sub]", names)
++	}
++}

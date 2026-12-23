@@ -767,6 +767,17 @@ func (pc *imapConn) List() ([]FolderInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	var subscribed map[string]bool
+	if !extended {
+		subs, err := c.Lsub("", "*").Collect()
+		if err != nil {
+			return nil, err
+		}
+		subscribed = map[string]bool{}
+		for _, s := range subs {
+			subscribed[CanonicalName(s.Mailbox)] = true
+		}
+	}
 	out := make([]FolderInfo, 0, len(list))
 	for _, d := range list {
 		f := FolderInfo{
@@ -777,9 +788,11 @@ func (pc *imapConn) List() ([]FolderInfo, error) {
 			}),
 			Selectable: !HasAttr(d.Attrs, imap.MailboxAttrNoSelect) && !HasAttr(d.Attrs, imap.MailboxAttrNonExistent),
 		}
-		// Without LIST-EXTENDED we'd need LSUB, which go-imap lacks:
-		// https://github.com/emersion/go-imap/issues/807
-		f.Subscribed = !extended || HasAttr(d.Attrs, imap.MailboxAttrSubscribed)
+		if extended {
+			f.Subscribed = HasAttr(d.Attrs, imap.MailboxAttrSubscribed)
+		} else {
+			f.Subscribed = subscribed[f.Name]
+		}
 		out = append(out, f)
 	}
 	return out, nil
