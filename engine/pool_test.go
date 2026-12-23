@@ -22,6 +22,12 @@ var testLog = slog.New(slog.NewTextHandler(io.Discard, nil))
 func newTestEngine(t *testing.T) (*Engine, *Account) {
 	t.Helper()
 	addr, _ := enginetest.IMAP(t, testLog, nil)
+	return newTestEngineAt(t, addr)
+}
+
+// newTestEngineAt is newTestEngine for the provider at addr.
+func newTestEngineAt(t *testing.T, addr string) (*Engine, *Account) {
+	t.Helper()
 	st, err := OpenStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

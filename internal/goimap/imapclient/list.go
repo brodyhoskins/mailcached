@@ -89,6 +89,21 @@ func (c *Client) List(ref, pattern string, options *imap.ListOptions) *ListComma
 	return cmd
 }
 
+// Lsub sends an LSUB command, which lists subscribed mailboxes on servers
+// without IMAP4rev2 or LIST-EXTENDED.
+//
+// LSUB replies use the LIST data format. A mailbox with the \Noselect
+// attribute is not subscribed itself but has subscribed children.
+//
+// The caller must fully consume the ListCommand.
+func (c *Client) Lsub(ref, pattern string) *ListCommand {
+	cmd := &ListCommand{mailboxes: make(chan *imap.ListData, 64)}
+	enc := c.beginCommand("LSUB", cmd)
+	enc.SP().Mailbox(ref).SP().Mailbox(pattern)
+	enc.end()
+	return cmd
+}
+
 func (c *Client) handleList() error {
 	data, err := readList(c.dec)
 	if err != nil {
