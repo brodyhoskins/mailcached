@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func openTestDB(t *testing.T) *sql.DB {
@@ -93,5 +95,46 @@ func TestMigrateV1(t *testing.T) {
 	}
 	if err := initSchema(db); err != nil {
 		t.Fatalf("second migration: %v", err)
+	}
+}
+
+// TestMigrateWaits checks that a migration waits for another writer to
+// finish, not fail.
+func TestMigrateWaits(t *testing.T) {
+	file := "file:" + filepath.Join(t.TempDir(), "state.sqlite3") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+	open := func() *sql.DB {
+		db, err := sql.Open("sqlite", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		db.SetMaxOpenConns(1)
+		return db
+	}
+	db := open()
+	if err := initSchema(db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
+	other := open()
+	conn, err := other.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_, _ = conn.ExecContext(context.Background(), `COMMIT`)
+	}()
+	if err := initSchema(open()); err != nil {
+		t.Fatalf("migration beside a writer: %v", err)
+	}
+	if v := userVersion(t, db); v != schemaVersion {
+		t.Fatalf("version %d, want %d", v, schemaVersion)
 	}
 }

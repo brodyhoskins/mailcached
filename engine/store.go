@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -268,10 +269,13 @@ func warm(path string) {
 
 // migrations bring a database from one version to the next: migrations[0]
 // takes version 1 to 2, and so on. Each runs in the transaction that sets
-// the new version. Never change a step that shipped: add one.
-var migrations = []func(tx *sql.Tx) error{
+// the new version, on one connection. Never change a step that shipped:
+// add one.
+var migrations = []func(ctx context.Context, conn *sql.Conn) error{
 	// 2: messages.thread (#54).
-	func(tx *sql.Tx) error { return addColumn(tx, "messages", "thread", "TEXT NOT NULL DEFAULT ''") },
+	func(ctx context.Context, conn *sql.Conn) error {
+		return addColumn(ctx, conn, "messages", "thread", "TEXT NOT NULL DEFAULT ''")
+	},
 }
 
 // schemaVersion is the version storeSchema is at.
@@ -293,38 +297,56 @@ func initSchema(db *sql.DB) error {
 		return err
 	case v > schemaVersion:
 		return fmt.Errorf("cache database has schema version %d, newer than this build's %d: run a newer mailcached", v, schemaVersion)
+	case v == schemaVersion:
+		// Tables new since version 1 that a database may lack (IF NOT EXISTS).
+		_, err := db.Exec(storeSchema)
+		return err
 	}
-	tx, err := db.Begin()
+	// BEGIN IMMEDIATE takes the write lock up front, waiting out another
+	// writer; a deferred transaction can fail at once on the upgrade.
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	if err := migrate(ctx, conn, v); err != nil {
+		_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `COMMIT`)
+	return err
+}
+
+// migrate runs the steps from version v on, in the open transaction.
+func migrate(ctx context.Context, conn *sql.Conn, v int) error {
 	for i := v; i < schemaVersion; i++ {
-		if err := migrations[i-1](tx); err != nil {
+		if err := migrations[i-1](ctx, conn); err != nil {
 			return fmt.Errorf("migrating the cache database to version %d: %w", i+1, err)
 		}
 	}
 	// Tables new since version 1 that a database may lack (IF NOT EXISTS).
-	if _, err := tx.Exec(storeSchema); err != nil {
+	if _, err := conn.ExecContext(ctx, storeSchema); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
+	return err
 }
 
 // addColumn adds a column to a table, unless it is there already: a
 // version 1 database made by an unreleased build may have it.
-func addColumn(tx *sql.Tx, table, column, decl string) error {
+func addColumn(ctx context.Context, conn *sql.Conn, table, column, decl string) error {
 	var n int
-	if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
 		return err
 	}
 	if n > 0 {
 		return nil
 	}
-	_, err := tx.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl))
+	_, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, table, column, decl))
 	return err
 }
 
